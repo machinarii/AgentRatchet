@@ -1,0 +1,3 @@
+#!/bin/sh
+root="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m apg "$@"
