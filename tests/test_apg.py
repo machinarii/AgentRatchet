@@ -1143,6 +1143,48 @@ else:  # rank the lineup: HELPED first, SAD last
             A.set_config(trim=None, speed=False)
             A.save_json(G.gdir() / "split.json", {**G.split(), "train": real["train"], "holdout": real["holdout"]})
 
+    def test_38_corrections_from_session_logs(self):
+        """bench/corrections.py counts a person's pushback, questions about the agent's work and resent messages in
+        Claude and Codex logs. It skips what no person typed, unattended runs, private folders, setup trouble,
+        research questions, links, and the history a resumed session copies into its new log."""
+        sys.path.insert(0, str(ROOT / "bench"))
+        import corrections as C
+        root = TMP / "corr"
+        cl, cx = root / "claude", root / "codex"
+        (cl / "-demo").mkdir(parents=True)
+        (cl / "-private").mkdir()
+        (cx / "2026").mkdir(parents=True)
+        u = lambda c, **o: json.dumps({"type": "user", "cwd": o.pop("cwd", "/w/demo"), "message": {"content": c}, **o})  # noqa: E731
+        (cl / "-demo" / "s.jsonl").write_text("\n".join([
+            u("fix the login page"), u([{"type": "tool_result", "content": "no such file"}]),
+            u("<system-reminder>no</system-reminder>"), u("No, that's wrong", isMeta=True),
+            u("the button looks awkward"), u([{"type": "text", "text": "[Request interrupted by user]"}]),
+            u("try again, i've fixed the token"), u("now add a footer"), u("did you push it?"), u("any tools for charts?"),
+            u("see https://x.io/v?si=1"), u("did you push it?"), "not json"]))
+        (cl / "-private" / "p.jsonl").write_text("\n".join([u("a", cwd="/w/projects-private/x"), u("wrong", cwd="/w/projects-private/x")]))
+        m = lambda t: json.dumps({"type": "response_item", "payload": {  # noqa: E731
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": t}]}})
+        meta = lambda src, ts="1": json.dumps({"type": "session_meta", "payload": {"cwd": "/w/app", "source": src, "timestamp": ts}})  # noqa: E731
+        aborted = json.dumps({"type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}})
+        (cx / "2026" / "a.jsonl").write_text("\n".join([meta("vscode"), m("# AGENTS.md instructions"), m("build it"),
+                                                       aborted, m("it's still broken")]))
+        (cx / "2026" / "b.jsonl").write_text("\n".join([meta("exec"), m("task"), m("wrong")]))
+        (cx / "2026" / "c.jsonl").write_text("\n".join([meta("vscode", "2"), m("build it"), m("it's still broken"),
+                                                       m("so the old login still works, right?")]))  # resumed a.jsonl
+        got = {(s["agent"], s["file"][-7:]): s for s in C.scan(str(cl), str(cx))}
+        self.assertEqual(sorted(got), [("claude", "s.jsonl"), ("codex", "a.jsonl"), ("codex", "c.jsonl")])
+        c = got["claude", "s.jsonl"]
+        self.assertEqual(c["turns"][:4], ["fix the login page", "the button looks awkward",
+                                          "try again, i've fixed the token", "now add a footer"])
+        self.assertEqual((c["corrections"], c["clarifications"], c["repeats"], c["interrupts"], c["followups"]),
+                         ([1], [4, 7], [7], 1, 7))
+        a = got["codex", "a.jsonl"]
+        self.assertEqual((a["turns"], a["corrections"], a["interrupts"]), (["build it", "it's still broken"], [1], 1))
+        r = got["codex", "c.jsonl"]  # only its new turn counts: the copied correction is not counted twice
+        self.assertEqual((r["new"], r["corrections"], r["clarifications"], r["followups"]), (2, [], [2], 1))
+        self.assertEqual(C.cut("open http://h/cb?code=abc&state=x ok"), "open http://h/cb?code=<hidden>&state=<hidden> ok")
+        self.assertEqual(C.corrections(["x", "nope", "No worries, thanks", "I said blue", "Redo"]), [1, 3, 4])
+
 
 if __name__ == "__main__":
     unittest.main()

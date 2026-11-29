@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/banner.png" width="100%" alt="AgentRatchet: every gain, locked in. A thinker statue cut open into floors of workers passing gears up to a ratchet in its head."></p>
+
 # Agent Proving Ground (`apg`)
 
 Agents improve on verified experience: failures become candidate rules, skills and check scripts; a candidate is
