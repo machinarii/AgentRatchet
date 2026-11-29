@@ -48,7 +48,8 @@ BUGS = [
      "A task with several --verify commands is scored all-or-nothing: when the first check passes and the second fails, "
      "both are recorded as failed. Each check must be recorded on its own, so a lesson that fixes one of two failure "
      "causes shows as progress (0% -> 50%)."),
-    ("trim-mode", False, "apg/evolve.py", '    mode = "remove" if c["kind"] == "remove" or trim else c["kind"]', '    mode = c["kind"]',
+    ("trim-mode", False, "apg/evolve.py", '    mode = "remove" if c["kind"] == "remove" or trim or ev0.get("demote") else "speed" if ev0.get("speed") else c["kind"]',
+     '    mode = "speed" if ev0.get("speed") else c["kind"]',
      "A trim candidate (a lesson with one part left out, drafted by `apg propose` once nothing is failing) is always "
      "rejected with 'no train gain'. A shortened lesson can't raise the score; it should be kept when the scores hold."),
     ("rollback", False, "apg/evolve.py", '"log,error,checks FROM runs WHERE subject=?"', '"log,error,NULL FROM runs WHERE subject=?"',
@@ -60,7 +61,7 @@ BUGS = [
      "marks the waiting candidate as rejected and carries on. Such an error must end the loop and leave the candidate "
      "waiting; only candidates that can never be applied may be settled as rejected."),
     ("leak", True, "apg/evolve.py",
-     'return why if why in ("no train gain", "blocked by the security scan") else "did not pass the gate"',
+     'return why if why in ("no train gain", NO_SPEEDUP, "blocked by the security scan") else "did not pass the gate"',
      "return why",
      "When a rejected lesson is fed back to the proposer for a retry, the feedback includes gate reasons such as "
      "'held-out is worse than baseline beyond noise'. That leaks results from the hidden set into proposals. Only 'no "
@@ -108,7 +109,8 @@ def suite(cwd):
 repo = TMP / "apg"
 shutil.copytree(ROOT, repo, ignore=lambda d, names: [n for n in names if n.startswith(".") or n in ("__pycache__", "bench")])
 (repo / "bench").mkdir()  # the suite runs the gate simulation; this file (the answer key) and the benchmark stay out
-shutil.copy2(ROOT / "bench" / "gate_sim.py", repo / "bench" / "gate_sim.py")
+for f in ("gate_sim.py", "gym_from_fixes.py"):  # the suite runs these
+    shutil.copy2(ROOT / "bench" / f, repo / "bench" / f)
 full = (ROOT / "tests" / "test_apg.py").read_text()
 cut = full[:full.index("    def test_29_")] + full[full.index('if __name__ == "__main__":'):]
 assert "def test_23_" in cut and "def test_24_" not in cut

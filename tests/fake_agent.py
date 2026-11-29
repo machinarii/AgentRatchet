@@ -1,8 +1,10 @@
 """Stand-in agent CLI for tests. Behavior depends only on the context apg installed:
-MAGIC:<file> in AGENTS.md -> creates <file>; BREAK -> deletes keep.txt; CRASH -> exits 3. Records if it could see hidden verifier files."""
+MAGIC:<file> in AGENTS.md -> creates <file>; with --follow it also reads the skill files AGENTS.md points to; BREAK -> deletes keep.txt; CRASH -> exits 3; SLOW in the prompt sleeps unless HURRY is in the context. Records if it could see hidden verifier files."""
 import json, os, re, subprocess, sys, time
 
 ctx = open("AGENTS.md").read() if os.path.exists("AGENTS.md") else ""
+if "--follow" in sys.argv:
+    ctx += "".join(open(f).read() for f in re.findall(r"^- Read before doing this kind of task: (\S+)", ctx, re.M))
 home = os.environ.get("APG_HOME", "")
 if (os.path.exists("check_hidden.sh") or "Memory protocol" in ctx
         or (home and os.path.exists(os.path.join(home, "gym")))):  # hidden file, memory protocol, or real apg home
@@ -38,6 +40,9 @@ if "CRASH" in ctx:
     sys.exit(3)
 if "SLEEP" in ctx:
     time.sleep(5)
+# SLOW in the task prompt takes time, unless the context says HURRY (or HURRY:<task> for that task only)
+if not (re.search(r"HURRY(?!:)", ctx) or f"HURRY:{os.environ.get('APG_TASK')}" in ctx):
+    time.sleep(0.4 * " ".join(sys.argv[1:]).count("SLOW"))
 if "BINARY" in ctx:
     sys.stdout.flush()
     sys.stdout.buffer.write(b"\xff\xfe not utf-8\n")

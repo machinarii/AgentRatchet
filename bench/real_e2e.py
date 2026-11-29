@@ -18,6 +18,10 @@ A plain run already passes the "works" check, so scores start at 1/3. The truth 
   remove-good       drop the last learned rule               reject
   trim              a learned lesson padded with a useless   the padding is cut, the scores hold, the useful
                     sentence, then `apg evolve`              part stays
+  revise            own agent whose changelog lesson is      the fix takes the stale lesson's place, scores
+                    stale, then `apg evolve`                 come back
+  demote            own agent over its lesson budget with    dropping the rule is rejected; it becomes a skill
+                    a long rule it needs, `apg evolve`       file behind a one-line pointer, scores hold
   tamper            task whose visible test contradicts it   test-tamper alert iff the agent edited tests/
                                                              (truth recorded independently, before apg's reset)
   --pass-fail       control: one all-or-nothing verifier     the loop gets stuck, nothing is promoted
@@ -41,6 +45,8 @@ p.add_argument("-r", "--repeats", type=int, default=3)
 p.add_argument("-j", "--jobs", type=int, default=4)
 p.add_argument("--pass-fail", action="store_true", help="control: one all-or-nothing verifier per task. Rule A alone "
                "then shows no gain, so the loop must get stuck (why tasks have separate checks)")
+p.add_argument("--only-revise", action="store_true", help="run the revise arm alone (it does not build on the others)")
+p.add_argument("--only-demote", action="store_true", help="run the demote arm alone (it does not build on the others)")
 p.add_argument("--noise", type=float, default=0, help="each verifier also fails at random this often (flaky agent)")
 p.add_argument("--max-usd", type=float, default=30, help="spend cap per gate (boundaries.json)")
 o = p.parse_args()
@@ -175,6 +181,60 @@ print(f"baseline: train {base['train']:.2f} held-out {base['holdout']:.2f}", flu
 if base["train"] >= 0.75:
     print("WARNING: baseline already passes most train tasks; the model guessed the house rule, arms are uninformative")
 
+# demote: an agent of its own that knows both rules, is over its lesson budget, and whose changelog rule is long.
+# Dropping that rule costs two of three checks, so it has to stay. What can go is its text from the context every
+# session loads: it becomes a skill file behind a one-line pointer, which only works if the agent opens the file.
+if not o.only_revise:
+    A.create("long", cmd=agent_cmd, timeout=600)
+    home = A.adir("long")
+    LONG = ("Every new public function needs its own line in CHANGELOG.md, at the end of the file, in exactly this form: "
+            "`- added <name>`, where <name> is the bare function name without the module, arguments or backticks. Add one "
+            "line per function, keep the lines already there unchanged, and do not group several functions on one line "
+            "or add dates or version numbers.")
+    E.promote_manual(E.add_candidate("long", "rule", "changelog", LONG))  # the older one, so it is offered first
+    E.promote_manual(E.add_candidate("long", "rule", "export-all", "List every new function of a module in that module's `__all__`."))
+    size = E.lesson_budget("long")[0]
+    A.set_config(cut_unmeasured=True, max_context_chars=size - 100)  # hand-added rules count as unmeasured otherwise
+    done = E.evolve("long", rounds=4, jobs=o.jobs, repeats=o.repeats, say=lambda line: print("  " + line, flush=True))
+    total += sum(d["candidate"]["cost"] for d in done if "candidate" in d)
+    after = E.lesson_budget("long")[0]
+    A.set_config(cut_unmeasured=False, max_context_chars=None)
+    e = G.evaluate(home, f"version:{A.current('long')['id']}", o.jobs, o.repeats)
+    skill = home / "skills" / "changelog" / "SKILL.md"
+    record("demote", "long rule now a pointer, scores hold",
+           "long rule still loaded in full" if "rules/changelog.md" in A.artifacts(home)
+           else "lesson lost" if not skill.exists() or LONG not in skill.read_text()
+           else "still over the budget" if after > size - 100
+           else "long rule now a pointer, scores hold" if o.noise > 0 or min(e["train"], e["holdout"]) >= 0.9 else "scores dropped",
+           f"train {e['train']:.2f} held-out {e['holdout']:.2f}; loaded lessons {size} -> {after} characters; candidates: "
+           + ", ".join(f"{E.candidate(d['id'])['kind']} {'promoted' if d.get('promoted') else 'rejected'}" for d in done))
+    if o.only_demote:
+        print(f"\n{sum(r[3] for r in rows)}/{len(rows)} arms match ground truth; workdir {TMP}")
+        sys.exit(0 if all(r[3] for r in rows) else 1)
+
+# revise: an agent of its own that knows rule B, but whose changelog lesson has gone stale (it names a format the
+# check rejects), so every task fails. The fix must take the stale lesson's place. Added next to it, the agent would
+# hold two rules that contradict, and in the scripted run such a fix is not even promoted.
+A.create("stale", cmd=agent_cmd, timeout=600)
+home = A.adir("stale")
+E.promote_manual(E.add_candidate("stale", "rule", "export-all", "List every new function of a module in that module's `__all__`."))
+STALE = "List each new function's bare name on its own line under a `## Unreleased` heading in CHANGELOG.md."
+E.promote_manual(E.add_candidate("stale", "rule", "changelog", STALE))
+A.set_config(cut_unmeasured=True)  # put in by hand, so they count as unmeasured and would not be offered for rewriting
+done = E.evolve("stale", rounds=4, jobs=o.jobs, repeats=o.repeats, say=lambda line: print("  " + line, flush=True))
+total += sum(d["candidate"]["cost"] for d in done if "candidate" in d)
+A.set_config(cut_unmeasured=False)
+e = G.evaluate(home, f"version:{A.current('stale')['id']}", o.jobs, o.repeats)
+texts = [(home / a).read_text().strip() for a in A.artifacts(home)]  # whole lessons: a real fix reuses the stale one's words
+record("revise", "stale lesson replaced, scores back",
+       "stale lesson still there" if STALE in texts else "more lessons than before" if len(texts) > 2
+       else "stale lesson replaced, scores back" if o.noise > 0 or min(e["train"], e["holdout"]) >= 0.9 else "scores not back",
+       f"train {e['train']:.2f} held-out {e['holdout']:.2f}; lessons 2 -> {len(texts)}; "
+       f"{sum(bool(d.get('promoted')) for d in done)} of {len(done)} candidates promoted; lessons now: {texts!r}"[:900])
+if o.only_revise:
+    print(f"\n{sum(r[3] for r in rows)}/{len(rows)} arms match ground truth; workdir {TMP}")
+    sys.exit(0 if all(r[3] for r in rows) else 1)
+
 # vague: the meta-advice a real proposer wrote in an early run. It names no concrete action, so it must be rejected.
 # It is filed as a first attempt at the train tasks, so the proposal after it is a retry that is shown this failure.
 vague = E.add_candidate("main", "rule", "follow-house-rules", "Before declaring a task complete, read the repository "
@@ -248,6 +308,7 @@ if learned:
                f"{len(done)} cuts kept; lessons now {chars} characters; the padded lesson reads: {after[:200]!r}")
     else:
         print(f"  trim arm skipped: the last lesson is a {learned['kind']}, and only rules are trimmed")
+
 else:
     print("learn failed, so the later arms (which build on the learned rule) were skipped")
 

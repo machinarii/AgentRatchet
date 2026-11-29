@@ -6,6 +6,7 @@ from .core import (ApgError, check_name, commit, config, home, ins, launcher_cmd
 
 KINDS = {"rule": "rules/{}.md", "skill": "skills/{}/SKILL.md", "script": "scripts/{}", "memory": "memory/{}.md"}
 ART_DIRS = ("rules", "skills", "scripts", "memory")
+SKILL_LINE = "Read before doing this kind of task: {}"
 DEFAULT_CMD = ["claude", "-p", "{prompt}", "--output-format", "json", "--permission-mode", "acceptEdits"]
 
 
@@ -129,16 +130,22 @@ def create(name, cmd=None, timeout=900, fork=None, fork_version=None):
 def render(d, base, gym=False):
     """Context text an agent session loads: intent + this agent's artifacts. `base` is where artifact files live.
     Gym runs drop the memory protocol so held-out tasks never get written into (or recalled from) shared memory."""
-    d = Path(d)
     intent = (home() / "intent.md").read_text() if (home() / "intent.md").exists() else ""
     if gym:
         intent = re.sub(r"\n## Memory protocol\n.*?(?=\n## |\Z)", "\n", intent, flags=re.S)
+    return intent.rstrip() + "\n\n\n" + lessons(d, base)
+
+
+def lessons(d, base):
+    """The lessons part of the context: rules in full, everything else as a one-line pointer. Its length is what
+    the lesson budget (config max_context_chars) counts, because this is what every session pays for."""
+    d = Path(d)
     arts = artifacts(d)
-    out = [intent.rstrip(), f"\n\n# Lessons (apg agent: {d.name})"]
+    out = [f"# Lessons (apg agent: {d.name})"]
     rules = [a for a in arts if a.startswith("rules/")]
     if rules:
         out.append("\n## Rules\n" + "\n".join("- " + " ".join((d / a).read_text().split()) for a in rules))
-    for title, pre, line in (("Skills", "skills/", "Read before doing this kind of task: {}"),
+    for title, pre, line in (("Skills", "skills/", SKILL_LINE),
                              ("Checks", "scripts/", "Run before you finish: {}"),
                              ("Notes", "memory/", "Background notes, read when relevant: {}")):
         items = [a for a in arts if a.startswith(pre)]

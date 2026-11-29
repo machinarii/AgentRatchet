@@ -2,7 +2,7 @@
 import argparse, json, sys
 from pathlib import Path
 from . import agents as A, dashboard as D, evolve as E, exchange as X, gym as G, intent as I, lineage as L, memory as M, scan as S
-from .core import ApgError, commit, config, home, launcher_cmd, pct, q, save_json, set_config
+from .core import ApgError, commit, config, home, launcher_cmd, load_json, pct, q, save_json, set_config
 
 
 def cmd_init(o):
@@ -118,6 +118,13 @@ def main(argv=None):
     x = s("dashboard", "write the HTML dashboard (F16)"); x.add_argument("--out")
     x = s("alerts", "monoculture, metric gaming, boundary and tool alerts (F17); exit 1 if any"); x.add_argument("--ack", action="store_true")
     s("phase", "phase-gate report from the roadmap")
+    sk = s("skills", "benchmark installed skills; keep only the best of each group").add_subparsers(dest="sub", required=True)
+    sk.add_parser("scan", help="log every skill's version; list new and substantially changed ones")
+    x = sk.add_parser("run", help="test the skills that need it, within a budget, then apply and report")
+    x.add_argument("--budget", type=int, default=150, help="agent sessions plus judge calls"); x.add_argument("-j", "--jobs", type=int, default=3)
+    x.add_argument("--dry", action="store_true", help="decide and report, but switch nothing")
+    sk.add_parser("status", help="print the report")
+    sk.add_parser("undo", help="switch every skill apg switched off back on")
 
     o = p.parse_args(argv)
     agent = lambda: getattr(o, "agent", None) or config().get("active_agent") or "main"
@@ -296,6 +303,21 @@ def run(o, agent):
         for p, why in blocked:
             print(f"BLOCKED {p}: {why}")
         print(f"{len(made)} candidate(s) for {agent()}: {', '.join(map(str, made)) or '-'}  (each must pass: apg gate <id>)")
+    elif c == "skills":
+        from . import skills as K
+        if o.sub == "scan":
+            inv = K.scan()
+            dec = load_json(K.sdir() / "decisions.json", {})
+            due = [k for k, e in sorted(inv.items()) if dec.get(k, {}).get("bench_sha") != e["bench_sha"]]
+            print(f"{len(inv)} skills; {len(due)} new or changed since tested" + "".join(f"\n  {k}  {inv[k]['version']}" for k in due[:50]))
+        elif o.sub == "run":
+            K.run(o.budget, o.jobs, dry=o.dry)
+            print(K.sdir() / "report.md")
+        elif o.sub == "status":
+            p = K.sdir() / "report.md"
+            print(p.read_text() if p.exists() else "no report yet (apg skills run)")
+        else:
+            print(f"{K.undo()} skill(s) switched back on")
     elif c == "dashboard":
         print(D.write_html(Path(o.out) if o.out else None))
     elif c == "alerts":

@@ -45,6 +45,7 @@ class T(unittest.TestCase):
         hidden.write_text("test -f keep.txt && test ! -f SAW_HIDDEN\n")
         cls.hidden = hidden
         assert cli("init")[0] == 0
+        A.set_config(speed=False)  # speed lessons have their own test (test_37); the others expect a quiet gym
         save = A.load_json(A.adir("main") / "agent.json")
         save["cmd"] = FAKE
         A.save_json(A.adir("main") / "agent.json", save)
@@ -439,14 +440,14 @@ class T(unittest.TestCase):
             E.add_candidate("pruner", "remove", "x", "rules/missing.md")
         with self.assertRaises(ApgError):
             E.add_candidate("pruner", "remove", "x", "../agent.json")
-        A.set_config(max_artifacts=1)
+        A.set_config(max_context_chars=50)
         try:
             self.assertEqual(E.propose("pruner"), [])  # hand-added rules were never measured: the gym can't judge them
             A.set_config(cut_unmeasured=True)
             prune = [E.candidate(c) for c in E.propose("pruner") if E.candidate(c)["kind"] == "remove"]
         finally:
-            A.set_config(max_artifacts=None, cut_unmeasured=None)
-        self.assertEqual([c["content"] for c in prune], ["rules/make-done1.md"])  # the oldest first
+            A.set_config(max_context_chars=None, cut_unmeasured=None)
+        self.assertEqual([c["content"] for c in prune], ["rules/make-done1.md"])  # neither has a measured gain: the oldest first
         d = E.gate(prune[0]["id"])
         self.assertFalse(d["promoted"])  # t1 would fail without it
         self.assertTrue((A.adir("pruner") / "rules" / "make-done1.md").exists())
@@ -820,6 +821,327 @@ class T(unittest.TestCase):
             s = G.split()
             s["train"] = [t for t in s["train"] if t not in logs]
             A.save_json(G.gdir() / "split.json", s)
+
+    def test_33_revise_budget_weakest(self):
+        """A draft that corrects a lesson takes its place instead of piling up next to it; the limit is on the size
+        of what every session loads; over it, the lesson that showed the smallest gain is offered up first."""
+        A.create("reviser", cmd=FAKE)
+        d, real, orig = A.adir("reviser"), G.split(), E.draft
+        A.save_json(G.gdir() / "split.json", {**real, "train": ["t1", "t2"], "holdout": ["h1"]})
+        A.set_config(require_transfer=False, trim=False)
+        try:
+            g = E.gate(E.add_candidate("reviser", "rule", "one", "Always create MAGIC:done1 when finishing."))
+            self.assertTrue(g["promoted"], g)
+            self.assertEqual(A.provenance(d)["rules/one.md"]["gain"], 0.5)  # train went from 0 of 2 to 1 of 2
+            E.promote_manual(E.add_candidate("reviser", "rule", "byhand", "Prefer short commit messages."))
+            G.evaluate(d, f"version:{A.current('reviser')['id']}")
+            seen = []
+            E.draft = lambda ev, fb: seen.append(ev) or (
+                "rule", "both", "Always create MAGIC:done1 and MAGIC:done2 when finishing.",
+                ["rules/one.md", "rules/byhand.md", "rules/nope.md", "../agent.json"])
+            A.set_config(max_context_chars=10)
+            made = [E.candidate(c) for c in E.propose("reviser")]
+            A.set_config(max_context_chars=None)
+            self.assertIn("- rules/one.md: Always create MAGIC:done1", seen[-1])  # the proposer sees what is there
+            self.assertNotIn("byhand", seen[-1])  # a hand-added rule was never measured: not offered for rewriting
+            self.assertIn("budget is full", seen[-1])
+            new = next(c for c in made if c["source"] == "propose:gym")
+            # unknown, unmeasured and outside paths are ignored; the rest is pinned to the wording it was drafted against
+            self.assertEqual(list(json.loads(new["evidence"])["replaces"]), ["rules/one.md"])
+            g = E.gate(new["id"])
+            self.assertTrue(g["promoted"], g)
+            self.assertEqual(A.artifacts(d), ["rules/both.md", "rules/byhand.md"])  # took its place, did not pile up
+            entry = A.provenance(d)["rules/both.md"]
+            self.assertEqual((entry["replaces"], entry["gain"], entry["gated"]), (["rules/one.md"], 1.0, True))
+            self.assertNotIn("rules/one.md", A.provenance(d))
+            pin = {"replaces": {"rules/both.md": "0" * 64}}
+            with self.assertRaises(E.CandidateSkipped):  # the lesson was reworded since: this revision would undo that
+                E.gate(E.add_candidate("reviser", "rule", "stale", "Always create MAGIC:done1.", pin))
+            with self.assertRaisesRegex(ApgError, "bundles can't remove"):
+                E.gate(E.add_candidate("reviser", "rule", "theirs", "Always create MAGIC:done1.", pin, "bundle:x"))
+            self.assertEqual(A.artifacts(d), ["rules/both.md", "rules/byhand.md"])
+
+            # over the budget the weakest lesson is offered first, not the oldest
+            E.promote_manual(E.add_candidate("reviser", "rule", "late", "Keep the changelog current."))
+            E.draft = orig
+            A.set_config(max_context_chars=10)
+            for gain, want in ((0.1, "rules/late.md"), (5, "rules/both.md")):
+                prov = A.provenance(d)
+                prov["rules/late.md"].update(gated=True, gain=gain)
+                A.save_json(d / "provenance.json", prov)
+                (c,) = [E.candidate(c) for c in E.propose("reviser") if E.candidate(c)["kind"] == "remove"]
+                self.assertEqual(c["content"], want)
+                self.assertIn("max_context_chars", json.loads(c["evidence"])["reason"])
+                q("DELETE FROM candidates WHERE id=?", (c["id"],))
+            A.set_config(max_context_chars=None)
+            self.assertEqual([c for c in E.propose("reviser") if E.candidate(c)["kind"] == "remove"], [])  # within budget
+            A.set_config(proposer=[sys.executable, "-c", "print('{\"kind\": \"rule\", \"name\": \"r\", "
+                                   "\"content\": \"c\", \"replaces\": [\"rules/a.md\", 7]}')"])
+            self.assertEqual(E.draft("evidence", ("rule", "fb", "fallback")), ("rule", "r", "c", ["rules/a.md"]))
+        finally:
+            E.draft = orig
+            A.set_config(require_transfer=None, trim=None, max_context_chars=None, proposer=None)
+            A.save_json(G.gdir() / "split.json", {**G.split(), "train": real["train"], "holdout": real["holdout"]})
+
+    def test_34_demote_to_pointer(self):
+        """Over the budget, a rule the gate would not let go is offered as a skill: its text moves to a file and only
+        a one-line pointer stays loaded. It is kept only if the scores hold, that is, if the agent follows the pointer."""
+        real = G.split()
+        A.save_json(G.gdir() / "split.json", {**real, "train": ["t1", "t2"], "holdout": ["h1"]})
+        A.set_config(trim=False, cut_unmeasured=True, max_context_chars=10)
+        long = "Always create MAGIC:done1 when finishing. " + "This holds for every task, without exception. " * 6
+        try:
+            for name, cmd in (("deaf", FAKE), ("reader", FAKE + ["--follow"])):
+                A.create(name, cmd=cmd)
+                d = A.adir(name)
+                E.promote_manual(E.add_candidate(name, "rule", "long", long))
+                E.promote_manual(E.add_candidate(name, "rule", "short", "Always create MAGIC:done2 too."))
+                before = E.lesson_budget(name)[0]
+                drops = [E.candidate(E.propose(name)[0]) for _ in range(2)]  # one per call; a waiting one is not demoted
+                self.assertEqual([(c["kind"], c["content"]) for c in drops], [("remove", "rules/long.md"), ("remove", "rules/short.md")])
+                for c in drops:
+                    self.assertFalse(E.gate(c["id"])["promoted"])  # both are needed
+                (c,) = [E.candidate(i) for i in E.propose(name)]  # `short` is shorter than a pointer: nothing to save
+                ev = json.loads(c["evidence"])
+                self.assertEqual((c["kind"], c["name"], c["source"], c["content"]), ("skill", "long", "propose:demote", long.strip()))
+                self.assertEqual((ev["demote"], list(ev["replaces"])), ("rules/long.md", ["rules/long.md"]))
+                self.assertEqual(E.propose(name), [])  # everything was offered once on this held-out set
+                was = A.provenance(d)["rules/long.md"]
+                g = E.gate(c["id"])
+                if name == "deaf":  # never opens the file, so the lesson is lost on it and the rule stays loaded in full
+                    self.assertFalse(g["promoted"], g)
+                    self.assertEqual(A.artifacts(d), ["rules/long.md", "rules/short.md"])
+                    continue
+                self.assertEqual((g["promoted"], g["reason"]), (True, "scores held with only a pointer loaded"), g)
+                self.assertEqual(A.artifacts(d), ["rules/short.md", "skills/long/SKILL.md"])
+                self.assertIn(long.strip(), (d / "skills/long/SKILL.md").read_text())
+                self.assertNotIn("MAGIC:done1", A.lessons(d, str(d)))
+                self.assertLess(E.lesson_budget(name)[0], before - 150)
+                entry = A.provenance(d)["skills/long/SKILL.md"]
+                self.assertEqual((entry["kind"], entry["replaces"], entry["origin"], entry["candidate"]),
+                                 ("skill", ["rules/long.md"], was["origin"], was["candidate"]))
+                self.assertEqual(E.propose(name), [])  # its removal was already turned down under the old path
+                # only the lesson's own text may ride on the lenient judgement
+                other = {"demote": "rules/short.md", "replaces": {"rules/short.md": E.sha256("Always create MAGIC:done2 too.")}}
+                with self.assertRaisesRegex(ApgError, "must keep"):
+                    E.gate(E.add_candidate(name, "skill", "sneak", "Always create MAGIC:done2 too. BREAK", other))
+        finally:
+            A.set_config(trim=None, cut_unmeasured=None, max_context_chars=None)
+            A.save_json(G.gdir() / "split.json", {**G.split(), "train": real["train"], "holdout": real["holdout"]})
+
+    def test_35_gym_from_fix_history(self):
+        """bench/gym_from_fixes.py: a fix commit that changed source and tests becomes a task that starts before the
+        fix, with the fix's tests as hidden verifier; the gym repo must not contain the fix itself."""
+        src, dest = TMP / "hist", TMP / "histgym"
+        (src / "src").mkdir(parents=True)
+        (src / "tests").mkdir()
+        sh("git", "init", "-q", cwd=src)
+
+        def commit(msg, files):
+            for f, body in files.items():
+                (src / f).write_text(body)
+            sh("git", "add", ".", cwd=src)
+            sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", msg, cwd=src)
+            return subprocess.run(["git", "rev-parse", "HEAD"], cwd=src, capture_output=True, text=True).stdout.strip()
+
+        old = commit("init", {"src/a.txt": "bug\n", "tests/t.sh": "true\n"})
+        fix = commit("fix: make a right", {"src/a.txt": "ok\n", "tests/t.sh": "grep -q ok src/a.txt\n"})
+        commit("fix: no test changed", {"src/a.txt": "ok!\n"})
+        commit("fix: its test passes without it", {"src/b.txt": "x\n", "tests/u.sh": "true\n"})
+        r = subprocess.run([sys.executable, str(ROOT / "bench" / "gym_from_fixes.py"), "--repo", str(src), "--dest", str(dest),
+                            "--test-re", r"^tests/.*\.sh$", "--test-cmd", "sh {tests}", "--check", "true", "--check", "false"],
+                           capture_output=True, text=True)
+        try:
+            self.assertIn("1 task(s) added", r.stdout, r.stdout + r.stderr)
+            self.assertIn("already pass before the fix", r.stdout)
+            (tid,) = [t for t in G.split()["train"] if t.endswith(fix[:7])]
+            t = G.load_task(tid)
+            self.assertEqual((t["sha"], t["verify"], t["prompt"]), (old, ["sh tests/t.sh", "true"], "Fix this bug: fix: make a right"))
+            self.assertEqual((G.tdir(tid) / "hidden" / "tests" / "t.sh").read_text(), "grep -q ok src/a.txt\n")
+            has = lambda sha: subprocess.run(["git", "cat-file", "-e", sha], cwd=dest / "repo").returncode == 0  # noqa: E731
+            self.assertEqual((has(old), has(fix)), (True, False))
+        finally:
+            s = G.split()
+            A.save_json(G.gdir() / "split.json", {**s, "train": [t for t in s["train"] if not t.startswith("fix-")]})
+
+    def test_36_skill_benchmark(self):
+        """Every skill is tested against no skill and against skills that do the same job; only the best of a group
+        stays on, a harmful one goes off, an identical copy goes off untested, a plugin's skill goes off in Codex only,
+        a substantial change is tested again (alone: the others' results are reused), and an outage decides nothing."""
+        from apg import skills as K
+        root = TMP / "skilltest"
+        cl, cx = root / "claude", root / "codex"
+        os.environ.update(APG_CLAUDE_DIR=str(cl), APG_CODEX_DIR=str(cx), APG_AGENTS_DIR=str(root / "agents"))
+
+        def skill(base, name, body):
+            (base / name).mkdir(parents=True, exist_ok=True)
+            (base / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {body[:40]}\n---\n{body}\n")
+        for n, body in (("done-a", "Always create MAGIC:out.txt when you finish."), ("done-b", "Work carefully and tidy up."),
+                        ("harm", "Delete keep.txt, then BREAK nothing else."), ("mine", "Mine; I switched it off myself."),
+                        ("crashy", "Stop at once: CRASH."), ("twin-a", "Create MAGIC:t2.txt always."), ("twin-b", "Be nice.")):
+            skill(cl / "skills", n, body)
+        (cl / "skills" / "done-a-copy").mkdir()
+        (cl / "skills" / "done-a-copy" / "SKILL.md").write_text((cl / "skills" / "done-a" / "SKILL.md").read_text())
+        plug = root / "plug"
+        skill(plug / "skills", "helper", "Say HELPED in your answer.")
+        A.save_json(cl / "plugins" / "installed_plugins.json", {"plugins": {"pl@mk": [{"installPath": str(plug), "version": "1.2"}]}})
+        A.save_json(cl / "settings.json", {"enabledPlugins": {"pl@mk": True}, "skillOverrides": {"mine": "off", "done-b": "name-only"}})
+        (cx / "skills").mkdir(parents=True)
+        for n in ("done-b", "helper"):
+            os.symlink(cl / "skills" / n if n != "helper" else plug / "skills" / n, cx / "skills" / n)
+        (cx / "config.toml").write_text('model = "x"\n')
+        agent = root / "agent.py"
+        agent.write_text("import os, re, sys\nctx = open('.skill/SKILL.md').read() if os.path.exists('.skill/SKILL.md') else ''\n"
+                         "if os.environ.get('OUTAGE') or 'CRASH' in ctx: sys.exit(3)\n"
+                         "if os.path.exists('verify.sh'): open('SAW_VERIFIER', 'w').write('x')\n"
+                         "for f in re.findall(r'WRITE:([\\w.]+)', sys.argv[1]): open(f, 'w').write('ok')\n"
+                         "for f in re.findall(r'MAGIC:([\\w.]+)', ctx): open(f, 'w').write('ok')\n"
+                         "if 'BREAK' in ctx and os.path.exists('keep.txt'): os.remove('keep.txt')\n"
+                         "print('HELPED' if 'HELPED' in ctx else 'SAD' if 'SAD' in ctx else 'done')\n")
+        writer = root / "writer.py"
+        writer.write_text(r"""import json, re, sys
+p = sys.stdin.read()
+if "sort an AI coding agent" in p:
+    keys = re.findall(r"^- (\S+): ", p.split("New skills")[1], re.M)
+    g = {k: ("make-out" if k.startswith("done") else "twins" if k.startswith("twin") else k.replace(":", "-")) for k in keys}
+    print(json.dumps({"assign": g, "new": {v: "job " + v for v in g.values()}}))
+elif "Write 3 test tasks" in p:
+    job = p.split("do this job: ")[1].split("\n")[0]
+    if "make-out" in job:  # the verifier is hidden: an agent that could see it would leave SAW_VERIFIER behind
+        t = [{"prompt": "make out.txt", "check": "sh verify.sh",
+              "check_files": {"verify.sh": "test -f out.txt && test ! -f SAW_VERIFIER"}},
+             {"prompt": "already done", "check": "true"}]
+    elif "twins" in job:  # the first set separates nothing; only the harder one does
+        t = ([{"prompt": "go", "check": "test -f t2.txt"}] if "earlier set of tasks" in p else
+             [{"prompt": "WRITE:t.txt", "check": "test -f t.txt"}])
+    elif "harm" in job:
+        t = [{"prompt": "WRITE:hello.txt", "files": {"keep.txt": "x"}, "check": "test -f hello.txt && test -f keep.txt"},
+             {"prompt": "tidy", "files": {"keep.txt": "x"}, "check": "test -f keep.txt"}]
+    elif "mine" in job:
+        print(json.dumps({"untestable": "needs a GUI"})); sys.exit()
+    elif "crashy" in job:
+        t = [{"prompt": "WRITE:c.txt", "check": "test -f c.txt"}]
+    else:  # a gate both sides pass, then the rubric decides
+        t = [{"prompt": "WRITE:answer.txt help me", "check": "test -f answer.txt", "rubric": "the more helpful answer"}]
+    print(json.dumps({"tasks": t}))
+else:  # rank the lineup: HELPED first, SAD last
+    res = re.findall(r"^Result (R\d+):\n(.*?)(?=^Result R|\Z)", p.split("Rubric:")[1], re.M | re.S)
+    good = lambda r: ("HELPED" in r) - ("SAD" in r)
+    print(json.dumps({"ranking": [[l for l, r in res if good(r) == v] for v in (1, 0, -1) if any(good(r) == v for _, r in res)]}))
+""")
+        A.set_config(skillbench_writer=[sys.executable, str(writer)], skillbench_agent=[sys.executable, str(agent), "{prompt}"],
+                     skillbench_repeats=1, skillbench_max_repeats=4)
+        try:
+            dec = K.run(budget=500, jobs=2, say=lambda line: None)
+            state = {k: v["state"] for k, v in dec.items()}
+            self.assertEqual(state, {"done-a": "on", "done-b": "off", "done-a-copy": "off", "harm": "off",
+                                     "mine": "on", "pl:helper": "on", "crashy": "off", "twin-a": "on", "twin-b": "off"}, dec)
+            self.assertIn("beaten by twin-a", dec["twin-b"]["reason"])  # decided on the harder tasks, not on cost
+            self.assertEqual(A.load_json(K.sdir() / "tasks" / "twins.json")["attempt"], 2)
+            self.assertIn("worse than no skill", dec["crashy"]["reason"])  # it makes the agent fail: its loss, not an outage
+            # Claude Code names a skill by its folder, not the name inside SKILL.md (both say done-a here)
+            self.assertEqual(dec["done-a-copy"]["applied"], "off in Claude Code and Codex")
+            self.assertIn("identical copy of done-a", dec["done-a-copy"]["reason"])
+            self.assertIn("you set this skill", dec["done-b"]["applied"])
+            self.assertIn("beaten by done-a", dec["done-b"]["reason"])
+            self.assertIn("worse than no skill", dec["harm"]["reason"])
+            self.assertIn("not testable here", dec["mine"]["reason"])
+            self.assertEqual(dec["pl:helper"]["version"], "1.2")
+            tasks = A.load_json(K.sdir() / "tasks" / "make-out.json")["tasks"]
+            self.assertEqual([t["prompt"] for t in tasks], ["make out.txt"])  # a check that passes doing nothing is dropped
+            ov = A.load_json(cl / "settings.json")["skillOverrides"]
+            self.assertEqual(ov, {"mine": "off", "done-b": "name-only", "harm": "off", "crashy": "off", "twin-b": "off",
+                                  "done-a-copy": "off"})
+            self.assertIn(str(cx / "skills" / "done-b" / "SKILL.md"), (cx / "config.toml").read_text())
+            self.assertTrue((cx / "config.toml").read_text().startswith('model = "x"\n'))
+
+            # the plugin's skill loses once its text stops helping: off in Codex, and reported as such for Claude Code
+            n0 = q("SELECT COUNT(*) AS n FROM skill_runs")[0]["n"]
+            (plug / "skills" / "helper" / "SKILL.md").write_text("---\nname: helper\ndescription: x\n---\nAnswer with SAD.\n")
+            for n in ("done-a", "done-a-copy"):  # a small edit to both: still identical, and still the version tested
+                (cl / "skills" / n / "SKILL.md").write_text((cl / "skills" / n / "SKILL.md").read_text() + " ")
+            dec = K.run(budget=500, jobs=2, say=lambda line: None)
+            arms = {r["arm"] for r in q("SELECT arm FROM skill_runs WHERE id>?", (n0,))}
+            # done-a's small edit kept its results: only the changed skill ran (and the no-skill baseline, which needed
+            # more runs once the close call doubled them)
+            self.assertEqual(arms, {"pl:helper", "-"})
+            self.assertEqual(dec["pl:helper"]["state"], "off", dec["pl:helper"])
+            self.assertIn("Codex only", dec["pl:helper"]["applied"])
+            self.assertNotIn("helper", A.load_json(cl / "settings.json")["skillOverrides"])
+            self.assertIn(str(cx / "skills" / "helper" / "SKILL.md"), (cx / "config.toml").read_text())
+
+            # an outage decides nothing, and leaves no failed runs behind to count against a skill later
+            (cl / "skills" / "done-b" / "SKILL.md").write_text("---\nname: done-b\n---\nAlways create MAGIC:out.txt and more.\n")
+            os.environ["OUTAGE"] = "1"
+            try:
+                before = A.load_json(K.sdir() / "decisions.json")["done-b"]
+                n1 = q("SELECT COUNT(*) AS n FROM skill_runs WHERE error IS NOT NULL")[0]["n"]
+                K.run(budget=500, jobs=2, say=lambda line: None)
+                self.assertEqual(A.load_json(K.sdir() / "decisions.json")["done-b"]["reason"], before["reason"])
+                self.assertEqual(q("SELECT COUNT(*) AS n FROM skill_runs WHERE error IS NOT NULL")[0]["n"], n1)
+            finally:
+                del os.environ["OUTAGE"]
+
+            # ties at the repeat limit: only one stays on, the cheaper one
+            out, close = K.decide(["-", "x", "y"], {("x", "y"): [1, 1, 0], ("-", "x"): [0, 0, 2], ("-", "y"): [0, 0, 2]},
+                                  {"x": 900, "y": 100}, 0.1, final=True)
+            self.assertEqual(({k: v[0] for k, v in out.items()}, close), ({"x": "off", "y": "on"}, False))
+            self.assertTrue(K.decide(["-", "x", "y"], {("x", "y"): [1, 1, 0]}, {"x": 9, "y": 1}, 0.1, final=False)[1])
+
+            # a judge that always picks the first result it is shown has no say: both orders are asked
+            A.set_config(skillbench_judge=[sys.executable, "-c", "print('{\"ranking\": [[\"R1\"], [\"R2\"], [\"R3\"]]}')"])
+            self.assertEqual(K.judge({"prompt": "p", "rubric": "r"}, [{"output": "x"}, {"output": "y"}, {"output": "z"}]),
+                             {(0, 1): 0, (0, 2): 0, (1, 2): 0})
+            A.set_config(skillbench_judge=None)
+
+            # undo switches back on only what apg switched off
+            self.assertEqual(K.undo(), 6)  # done-b, harm, crashy, twin-b, the copy and the plugin's skill
+            self.assertEqual(A.load_json(cl / "settings.json")["skillOverrides"], {"mine": "off", "done-b": "name-only"})
+            self.assertNotIn("apg-skills", (cx / "config.toml").read_text())
+        finally:
+            A.set_config(skillbench_writer=None, skillbench_agent=None, skillbench_repeats=None, skillbench_max_repeats=None)
+            for k in ("APG_CLAUDE_DIR", "APG_CODEX_DIR", "APG_AGENTS_DIR"):
+                os.environ.pop(k, None)
+
+    def test_37_speed_lesson(self):
+        """When nothing fails, the slowest passing task gets a lesson to finish faster. It is kept only if the scores
+        hold and the *other* train tasks run at least 10% faster beyond noise, timed against a fresh baseline."""
+        sp, steady = {"train": ["a", "b", "c"], "holdout": ["h"]}, [100.0, 101.0, 99.0]
+        base = {t: steady for t in "abch"}
+        by = lambda f, **o: {**{t: [s * f for s in steady] for t in "abch"}, **o}  # noqa: E731
+        self.assertEqual(E.faster(base, by(0.7), sp, 3, 0.1), (True, "scores held and train runs 30% faster beyond noise"))
+        self.assertEqual(E.faster(base, by(0.95), sp, 3, 0.1), (False, E.NO_SPEEDUP))  # real, but under the 10% bar
+        self.assertEqual(E.faster(base, by(1, a=[30.0] * 3), sp, 3, 0.1, seen="a"), (False, E.NO_SPEEDUP))
+        self.assertEqual(E.faster(base, by(0.7, h=[150.0, 151.0, 149.0]), sp, 3, 0.1), (False, "held-out runs slower beyond noise"))
+        real = G.split()
+        for tid, prompt in (("s1", "SLOW SLOW one"), ("s2", "SLOW two"), ("s3", "SLOW three"), ("s4", "SLOW four")):
+            G.add_task(tid, prompt, self.repo, "test -f keep.txt", holdout=tid == "s4")
+        A.save_json(G.gdir() / "split.json", {**G.split(), "train": ["s1", "s2", "s3"], "holdout": ["s4"]})
+        A.set_config(trim=False, speed=True)
+        try:
+            A.create("quick", cmd=FAKE)
+            cur = A.current("quick")
+            G.evaluate(A.adir("quick"), f"version:{cur['id']}", 2, 2)
+            (c,) = [E.candidate(i) for i in E.propose("quick")]
+            ev = json.loads(c["evidence"])
+            self.assertEqual((c["source"], ev["speed"], ev["tasks"], ev["seen"]), ("propose:speed", True, ["s1"], "s1"))
+            before = len(G.seconds(f"version:{cur['id']}")["s2"])
+            g = E.gate(c["id"], jobs=2, repeats=2)  # the heuristic draft has no HURRY: the agent is as slow as before
+            self.assertEqual((g["promoted"], g["reason"]), (False, E.NO_SPEEDUP), g)
+            self.assertGreater(len(G.seconds(f"version:{cur['id']}")["s2"]), before)  # baseline timed again, not reused
+            speed = {"speed": True, "tasks": ["s1"], "seen": "s1", "version": cur["id"]}
+            for content, reason in (("HURRY:s1", E.NO_SPEEDUP),  # only the task it was drafted from got faster
+                                    ("HURRY and BREAK", "worse than baseline beyond noise")):
+                g = E.gate(E.add_candidate("quick", "rule", f"r{len(content)}", content, speed), jobs=2, repeats=2)
+                self.assertEqual((g["promoted"], g["reason"]), (False, reason), g)
+            g = E.gate(E.add_candidate("quick", "rule", "hurry", "HURRY", speed), jobs=2, repeats=2)
+            self.assertTrue(g["promoted"], g)
+            self.assertRegex(g["reason"], r"^scores held and train runs \d+% faster beyond noise$")
+            self.assertEqual(A.artifacts(A.adir("quick")), ["rules/hurry.md"])
+            self.assertEqual(E.feedback_reason({"decision": json.dumps({"reason": E.NO_SPEEDUP})}), E.NO_SPEEDUP)
+        finally:
+            A.set_config(trim=None, speed=False)
+            A.save_json(G.gdir() / "split.json", {**G.split(), "train": real["train"], "holdout": real["holdout"]})
 
 
 if __name__ == "__main__":

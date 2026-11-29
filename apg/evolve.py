@@ -1,5 +1,5 @@
 """Evolution: candidate changes (F9), the promotion gate (F10), versioned promotion and rollback (F11)."""
-import json, math, re, shutil, subprocess, tempfile
+import json, math, random, re, shutil, statistics, subprocess, tempfile
 from collections import Counter
 from pathlib import Path
 from . import agents as A, gym, memory, scan as S
@@ -66,10 +66,17 @@ def materialize(c):
         return td, {"ok": True, "findings": [], "behavioral": {"status": "n/a"}}
     path = A.artifact_path(c["kind"], c["name"])
     trim = json.loads(c["evidence"] or "{}")
-    if trim.get("trim"):  # the full replacement text was cut from one exact wording; on any other it would undo later changes
-        f = A.need(c["agent"]) / trim["trim"]
-        if not f.exists() or sha256(f.read_text().strip()) != trim.get("of"):
-            raise CandidateSkipped(f"{trim['trim']} changed after this trim was drafted")
+    # A trim or a revision was written against one exact wording; on any other it would undo later changes.
+    drafted = {**(trim.get("replaces") or {}), **({trim["trim"]: trim.get("of")} if trim.get("trim") else {})}
+    if trim.get("replaces") and c["source"].startswith("bundle:"):
+        raise ApgError("bundles can't remove artifacts")
+    live = A.artifacts(A.need(c["agent"]))
+    for old, digest in drafted.items():
+        if old not in live or sha256((A.need(c["agent"]) / old).read_text().strip()) != digest:
+            raise CandidateSkipped(f"{old} changed after this was drafted")
+    # A demotion only has to hold the scores (like a removal), so it must not be a way to slip in other text.
+    if trim.get("demote") and sha256(c["content"].strip()) != drafted.get(trim["demote"]):
+        raise ApgError("a demotion must keep the lesson's text")
     content = _content(c["kind"], c["name"], c["content"])
     res = S.scan(content, path)
     if c["kind"] == "script" and c["source"].startswith("bundle:"):
@@ -88,9 +95,16 @@ def materialize(c):
     entry = {"origin": c["source"], "candidate": c["id"], "kind": c["kind"], "sha256": sha256(content),
              "scan": S.summary(res), "tier": prov.get(path, {}).get("tier", "private"),
              "parents": ev.get("provenance", []), "version": A.current(c["agent"])["n"] + 1, "ts": now()}
-    if ev.get("trim") and path in prov:  # a shortened lesson is still the same lesson: keep where it came from
-        entry = {**prov[path], "sha256": entry["sha256"], "scan": entry["scan"], "version": entry["version"],
-                 "trimmed_by": c["id"]}
+    same = ev.get("trim") or ev.get("demote")
+    if same in prov:  # a shortened or demoted lesson is still the same lesson: keep where it came from
+        entry = {**prov[same], "kind": c["kind"], "sha256": entry["sha256"], "scan": entry["scan"],
+                 "version": entry["version"], **({"trimmed_by": c["id"]} if ev.get("trim") else {})}
+    gone = [old for old in ev.get("replaces") or {} if old != path]
+    if gone:  # a revision takes the place of the lessons it rewrites, and inherits what they were shown to be worth
+        entry.update(replaces=gone, gain=sum(prov.get(old, {}).get("gain", 0) for old in gone))
+        for old in gone:
+            (td / old).unlink()
+            prov.pop(old, None)
     prov[path] = entry
     save_json(td / "provenance.json", prov)
     return td, res
@@ -138,6 +152,42 @@ def p_shift(base, cand, tasks, worse=False):
     return min(1.0, sum(p for tot, p in dist.items() if (tot <= obs if worse else tot >= obs)))
 
 
+SPEEDUP = 0.9  # a speed lesson must cut run time by at least 10%: a smaller gain does not pay for the context it adds
+NO_SPEEDUP = "not 10% faster beyond noise on train"
+
+
+def p_time(base, cand, tasks, slower=False, draws=4000):
+    """One-sided p-value that the candidate's log run times on `tasks` are this much lower (or higher, `slower`) than
+    baseline's by chance alone. Paired by task like p_shift: under 'no difference' which side each of a task's run
+    times landed on is random, so the labels are shuffled within each task (Monte Carlo, fixed seed)."""
+    pools = [(cand[t] + base[t], len(cand[t])) for t in tasks if cand.get(t) and base.get(t)]
+    if not pools:
+        return 1.0
+    stat = lambda ps: sum(sum(p[:m]) / m - sum(p[m:]) / (len(p) - m) for p, m in ps)  # noqa: E731
+    obs, rng, hits = stat(pools), random.Random(0), 0
+    for _ in range(draws):
+        s = stat([(rng.sample(p, len(p)), m) for p, m in pools])
+        hits += s >= obs - 1e-12 if slower else s <= obs + 1e-12
+    return (hits + 1) / (draws + 1)
+
+
+def faster(base, cand, split, n, alpha, seen=None):
+    """(ok, reason) for a speed lesson whose scores already held: train runs at least 10% faster beyond noise, on
+    tasks other than the one it was drafted from (that one could just have been handed its answer), and held-out runs
+    not slower beyond noise. `base`/`cand`: {task: [seconds]}, of which the last `n` per task count."""
+    logs = lambda runs: {t: [math.log(max(s, 0.01)) for s in v[-n:]] for t, v in runs.items()}  # noqa: E731
+    b, c = logs(base), logs(cand)
+    if p_time(b, c, split["holdout"], slower=True) <= alpha:
+        return False, "held-out runs slower beyond noise"
+    tr = [t for t in split["train"] if t != seen and b.get(t) and c.get(t)]
+    if not tr:
+        return False, NO_SPEEDUP
+    ratio = math.exp(sum(statistics.mean(c[t]) - statistics.mean(b[t]) for t in tr) / len(tr))
+    if ratio > SPEEDUP or p_time(b, c, tr) > alpha:
+        return False, NO_SPEEDUP
+    return True, f"scores held and train runs {1 - ratio:.0%} faster beyond noise"
+
+
 def decide(kind, base, cand, split, alpha=0.1, final=True, seen=None):
     """(True | False | None, reason): promote, reject, or too close to call (None, only when not `final`).
     A plain 'candidate scored higher' rule promotes a do-nothing lesson about 1 time in 4 when the agent is noisy
@@ -148,7 +198,7 @@ def decide(kind, base, cand, split, alpha=0.1, final=True, seen=None):
         return sum(sum(runs[t]) for t in tasks) / max(1, sum(len(runs[t]) for t in tasks))
     tr, ho = gym.in_split(base, split["train"]), gym.in_split(base, split["holdout"])  # one entry per check
     tb, tc, hb, hc = rate(base, tr), rate(cand, tr), rate(base, ho), rate(cand, ho)
-    if kind in ("remove", "merge"):  # only has to hold the line: the same scores with less context is the win
+    if kind in ("remove", "merge", "speed"):  # only has to hold the line: the same scores with less context (or time)
         # One test over all tasks, not one per split: two tests reject a harmless removal twice as often by chance.
         p = p_shift(base, cand, tr + ho, worse=True)
         if p <= alpha:
@@ -190,7 +240,7 @@ def verdict(kind, measure, split, repeats, cap, alpha, seen=None):
         # A promotion rests on "held-out did not drop". When held-out results are mixed (the same task both passes
         # and fails), a few runs can hide a real drop, so look once more with double the runs before promoting.
         mixed = any(0 < sum(x[t]) < len(x[t]) for x in (base, cand) for t in gym.in_split(base, split["holdout"]))
-        if ok and kind not in ("remove", "merge") and mixed and not confirmed and r < cap:
+        if ok and kind not in ("remove", "merge", "speed") and mixed and not confirmed and r < cap:
             ok, confirmed = None, True
         if ok is not None:
             return ok, why, r
@@ -213,8 +263,9 @@ def gate(cid, jobs=1, repeats=1, fresh=False):
                                    "set; rotate it first (apg gym rotate)")
     cur = A.current(c["agent"])
     ev0 = json.loads(c["evidence"] or "{}")
-    trim = ev0.get("trim")  # a shortened lesson is judged like a removal
-    mode = "remove" if c["kind"] == "remove" or trim else c["kind"]
+    trim = ev0.get("trim")  # a shortened lesson is judged like a removal, and so is one demoted to a pointer
+    mode = "remove" if c["kind"] == "remove" or trim or ev0.get("demote") else "speed" if ev0.get("speed") else c["kind"]
+    fresh = fresh or mode == "speed"  # run times drift with the provider's load: both sides must be timed together
     try:
         td, res = materialize(c)
     except CandidateSkipped as err:  # can never be applied: settle it, or it would block every later run of the loop
@@ -234,7 +285,7 @@ def gate(cid, jobs=1, repeats=1, fresh=False):
                                       after=start if fresh else 0)
             sp = gym.split()
             ev["side"] = "candidate"
-            if mode != "remove":
+            if mode not in ("remove", "speed"):
                 # Train first. Without a train gain the answer is already no, so the held-out runs are skipped:
                 # most proposals end here, it saves their share of the cost, and every look at held-out leaks a little.
                 ev["cand"] = gym.evaluate(td, f"candidate:{cid}", jobs, r, budget=budget, after=start, only=sp["train"])
@@ -256,14 +307,22 @@ def gate(cid, jobs=1, repeats=1, fresh=False):
             set_status(cid, "rejected", {"reason": "the agent crashes with this change", "promoted": False, "ts": now()})
             raise CandidateSkipped(f"candidate {cid}: the agent crashes with this change (it runs fine without it)")
         base, cand = ev["base"], ev["cand"]
+        if ok and ev0.get("demote"):
+            why = "scores held with only a pointer loaded"
+        if ok and mode == "speed":
+            ok, why = faster(gym.seconds(f"version:{cur['id']}", start), gym.seconds(f"candidate:{cid}", start),
+                             gym.split(), used, alpha, seen)
         decision = {"baseline": _rates(base), "candidate": _rates(cand), "baseline_version": cur["id"],
                     "rule": ("train and held-out not worse than baseline beyond noise" if mode == "remove" else
-                             "train gain beyond noise and holdout >= baseline") + f" (alpha {alpha:g})",
+                             "scores not worse beyond noise, train runs >=10% faster beyond noise, held-out not slower"
+                             if mode == "speed" else "train gain beyond noise and holdout >= baseline") + f" (alpha {alpha:g})",
                     "reason": why, "repeats": used, "promoted": ok, "scan": S.summary(res), "ts": now()}
         if ok:
             if mode != "remove":  # it showed a measurable gain, so the gym may later trim or prune it on evidence
                 prov = A.provenance(td)
-                prov[A.artifact_path(c["kind"], c["name"])]["gated"] = True
+                entry = prov[A.artifact_path(c["kind"], c["name"])]
+                # the gain is kept so that, over budget, the lesson worth least is offered for removal first
+                entry.update(gated=True, gain=round(entry.get("gain", 0) + cand["train"] - base["train"], 4))
                 save_json(td / "provenance.json", prov)
             vid = adopt(c["agent"], td, "promote", f"candidate {cid} ({c['kind']} {c['name']})",
                         {"candidate": cid, **decision}, expect=cur["id"])
@@ -374,7 +433,10 @@ The agent never sees this evidence or the verifier, only your lesson. So make it
 the exact action, file, command or format the evidence shows (e.g. "Run `npm run lint` and fix every warning before
 you finish"). Never write meta-advice like "read the instructions" or "follow the house rules": if the agent could
 have learned it from its instructions, it would not have failed.
-Reply with only JSON: {"kind": "rule|skill|script", "name": "kebab-case-name", "content": "..."}
+The evidence may end with the lessons the agent already has. If yours repeats, corrects or extends one of them, do
+not add a near-copy next to it: write ONE lesson that keeps every instruction of the old one that still holds, plus
+what was missing, and list the lessons it takes the place of in "replaces". Leave "replaces" out for a new cause.
+Reply with only JSON: {"kind": "rule|skill|script", "name": "kebab-case-name", "content": "...", "replaces": ["rules/x.md"]}
 
 Evidence:
 """
@@ -398,8 +460,23 @@ def draft(evidence_text, fallback):
     obj = ask(PROPOSER_PROMPT + evidence_text) or {}
     content = obj.get("content")
     if obj.get("kind") in ("rule", "skill", "script") and isinstance(content, str) and content.strip():
-        return obj["kind"], slug(str(obj.get("name") or content), 30), content
+        rep = obj.get("replaces")
+        rep = [p for p in rep if isinstance(p, str)] if isinstance(rep, list) else []
+        return (obj["kind"], slug(str(obj.get("name") or content), 30), content, *([rep] if rep else []))
     return fallback
+
+
+def revisable(agent):
+    """{path: text} of the rules a new lesson may take the place of. Only rules the gym measured (see `measured`):
+    a rule added by hand was never shown to matter, so the gate could not tell if rewriting it lost something."""
+    d = A.adir(agent)
+    prov = A.provenance(d)
+    return {a: (d / a).read_text().strip() for a in A.artifacts(d) if a.startswith("rules/") and measured(prov, a)}
+
+
+def lesson_budget(agent):
+    """(characters of lessons every session loads, the limit from config max_context_chars)."""
+    return len(A.lessons(A.adir(agent), str(A.adir(agent)))), int(config().get("max_context_chars") or 4000)
 
 
 SPLIT_PROMPT = """This lesson is part of a coding agent's standing instructions. Split it into its separate
@@ -528,7 +605,7 @@ def feedback_reason(r):
     a little of the hidden set into the next proposal), and so is everything that would reveal them by elimination:
     only "it changed nothing on train" and a scan block are told apart from the rest."""
     why = json.loads(r["decision"] or "{}").get("reason", "blocked by the security scan")
-    return why if why in ("no train gain", "blocked by the security scan") else "did not pass the gate"
+    return why if why in ("no train gain", NO_SPEEDUP, "blocked by the security scan") else "did not pass the gate"
 
 
 def free_name(agent, kind, name):
@@ -546,15 +623,28 @@ def free_name(agent, kind, name):
 def propose(agent):
     """Candidates from uncovered failure clusters (episodes) and from failing *train* tasks. Held-out never feeds this."""
     A.need(agent)
-    made = []
+    made, old = [], revisable(agent)
+    size, cap = lesson_budget(agent)
+    known = ""
+    if old:
+        known = "\n\nLessons the agent already has:\n" + "".join(f"- {p}: {' '.join(t.split())}\n" for p, t in old.items())
+        if size > cap:
+            known += "The agent's lesson budget is full, so replace one of these if yours covers the same ground.\n"
+
+    def add(kind, name, content, evidence, source, rep):
+        """File a draft; the lessons it rewrites are pinned to the wording it was drafted against."""
+        gone = {p: sha256(old[p]) for p in (rep[0] if rep else []) if p in old}
+        return add_candidate(agent, kind, free_name(agent, kind, name), content,
+                             {**evidence, **({"replaces": gone} if gone else {})}, source)
+
     for g in memory.uncovered_clusters():
         ids = [f["id"] for f in g]
         cause, n = Counter(f["cause"] or f["task"] for f in g).most_common(1)[0]
         ev = "\n".join(f"- task: {f['task']}\n  failure cause: {f['cause']}" for f in g)
         fb = ("rule", f"{slug(cause, 30)}-{sha256(cause)[:4]}",
               f"Known recurring failure ({len(g)}x): {cause}. Check for it before you finish.")
-        kind, name, content = draft(ev, fb)
-        made.append(add_candidate(agent, kind, free_name(agent, kind, name), content, {"episodes": ids}, "propose:episodes"))
+        kind, name, content, *rep = draft(ev + known, fb)
+        made.append(add(kind, name, content, {"episodes": ids}, "propose:episodes", rep))
     # what worked, not only what failed (ReasoningBank, Training-Free GRPO); only passes that say what worked
     for g in memory.uncovered_clusters("pass"):
         ids = [f["id"] for f in g]
@@ -562,8 +652,8 @@ def propose(agent):
         ev = "Successes to repeat:\n" + "\n".join(f"- task: {f['task']}\n  what worked: {f['cause']}" for f in g)
         fb = ("rule", f"worked-{slug(note, 22)}-{sha256(note)[:4]}",
               f"Worked before ({len(g)}x): {note}. Prefer this approach on similar tasks.")
-        kind, name, content = draft(ev, fb)
-        made.append(add_candidate(agent, kind, free_name(agent, kind, name), content, {"episodes": ids}, "propose:successes"))
+        kind, name, content, *rep = draft(ev + known, fb)
+        made.append(add(kind, name, content, {"episodes": ids}, "propose:successes", rep))
     cur = A.current(agent)
     train = gym.split()["train"]
     res = gym.results(f"version:{cur['id']}", shape={t: len(gym.checks_of(gym.load_task(t))) for t in train})
@@ -595,6 +685,20 @@ def propose(agent):
               (f"version:{cur['id']}", t, passed))
         return r[0]["log"] if r else ""  # whole stored log: the signature needs every check's header
 
+    def retry(ts, ev, fb, extra, source):
+        """Draft for tasks `ts`, shown the lessons already turned down for them, and file it if it is new."""
+        past = list({r["content"].strip(): r for x in ts for r in tried.get(x, [])}.values())
+        if past:
+            ev += ("\nAlready tried for these tasks and turned down. Do not repeat or reword them; work out what they "
+                   "missed:\n" + "".join(f"- [{r['kind']}] {' '.join(r['content'].split())[:300]} -> "
+                                         f"{feedback_reason(r)}\n" for r in past))
+        kind, name, content, *rep = draft(ev + known, fb)
+        if content.strip() in {r["content"].strip() for r in past}:
+            return  # nothing new to try (e.g. the heuristic draft again)
+        if past:
+            name = f"{name[:36]}-{len(past) + 1}"
+        made.append(add(kind, name, content, {"tasks": ts, "seen": ts[0], "version": cur["id"], **extra}, source, rep))
+
     # tasks failing with the same verifier message share one cause, so they get one candidate, not one each
     # (a real run proposed the same CHANGELOG fix four times, and each extra gate costs a full evaluation)
     groups = {}
@@ -613,33 +717,54 @@ def propose(agent):
         else:
             ev += f"last run log (tail):\n{last(t, 0)[-3000:]}"
             fb = ("rule", f"task-{t}"[:40], f"For tasks like '{task['prompt'][:100]}': make sure `{' && '.join(gym.checks_of(task))}` passes before you finish.")
-        past = list({r["content"].strip(): r for x in ts for r in tried.get(x, [])}.values())
-        if past:
-            ev += ("\nAlready tried for these tasks and turned down (the pass rate did not improve). Do not repeat or "
-                   "reword them; work out what they missed:\n" + "".join(
-                       f"- [{r['kind']}] {' '.join(r['content'].split())[:300]} -> "
-                       f"{feedback_reason(r)}\n" for r in past))
-        kind, name, content = draft(ev, fb)
-        if content.strip() in {r["content"].strip() for r in past}:
-            continue  # nothing new to try (e.g. the heuristic draft again)
-        if past:
-            name = f"{name[:36]}-{len(past) + 1}"
-        made.append(add_candidate(agent, kind, free_name(agent, kind, name), content,
-                                  {"tasks": ts, "seen": t, "version": cur["id"], "pass_rate": [sum(sum(res[x]) for x in ts),
-                                                                                    sum(len(res[x]) for x in ts)]},
-                                  "propose:gym"))
+        retry(ts, ev, fb, {"pass_rate": [sum(sum(res[x]) for x in ts), sum(len(res[x]) for x in ts)]}, "propose:gym")
+    # Nothing fails. In self-rewriting (arXiv 2611.21885) the largest gain came from answers that were right but did
+    # not stop; here that is a task every run passes, slowly. A lesson that gets there in fewer steps is a gain too.
+    secs = gym.seconds(f"version:{cur['id']}")
+    slow = [t for t in train if t not in pending and len(tried.get(t, [])) < limit and res.get(t) and all(res[t])
+            and secs.get(t)]
+    if not made and slow and config().get("speed") is not False:
+        med = lambda t: statistics.median(secs[t])  # noqa: E731
+        t = max(slow, key=med)
+        task = gym.load_task(t)
+        ev = (f"task: {task['prompt']}\nThis task passes in every run ({len(res[t])} of {len(res[t])}), but it is the "
+              f"slowest: {med(t):.0f}s per run, against a typical {statistics.median(map(med, slow)):.0f}s. Write ONE "
+              "lesson that gets the agent to the same result in fewer steps and tokens on tasks like it, from what the "
+              "log shows it spending time on (re-reading files, re-running the whole test suite, exploring code the "
+              "task does not touch). Never tell it to skip a test, build or check that its work needs. It is judged "
+              "only on OTHER tasks, so it must be a habit for this repository and kind of work: name no file, "
+              "function or fix of this task (a real draft that spelled out this task's fix sped up nothing else).\n"
+              f"a passing run log (tail):\n{last(t, 1)[-3000:]}")
+        fb = ("rule", f"speed-{t}"[:40], f"For tasks like '{task['prompt'][:100]}': go straight to the files the task "
+              "names, run only the tests that cover your change while you work, and run the full checks once at the end.")
+        retry([t], ev, fb, {"speed": True, "seconds": round(med(t), 1)}, "propose:speed")
     if not made and config().get("trim") is not False:  # nothing left to fix: see if a lesson can be shortened
         made += propose_trims(agent, cur)
-    # past the artifact budget, propose dropping the oldest lesson not already tried on this held-out set
-    arts, cap = A.artifacts(A.adir(agent)), int(config().get("max_artifacts") or 20)
-    if len(arts) > cap:
-        rotated = gym.split().get("rotated") or ""
-        tried = {r["content"] for r in q("SELECT content, status, decision FROM candidates WHERE agent=? AND kind='remove'", (agent,))
-                 if r["status"] == "proposed" or json.loads(r["decision"] or "{}").get("ts", "") >= rotated}
-        prov = A.provenance(A.adir(agent))
-        for path in sorted((a for a in arts if a not in tried and measured(prov, a)), key=lambda a: prov.get(a, {}).get("ts", "")):
-            made.append(add_candidate(agent, "remove", f"drop-{slug(path, 30)}", path,
-                                      {"version": cur["id"], "reason": f"{len(arts)} artifacts > max_artifacts {cap}"},
-                                      "propose:prune"))
-            break
+    # Over the lesson budget: offer to drop the lesson that showed the smallest gain when it was promoted (the
+    # oldest among equals), skipping any already tried on this held-out set. The gate still decides. A rule the gate
+    # would not let go is worth keeping, so it is offered for demotion instead: its text moves to a skill file and
+    # only a one-line pointer stays loaded, kept if the scores hold (that is, if the agent follows the pointer).
+    if size > cap:
+        d, rotated = A.adir(agent), gym.split().get("rotated") or ""
+        prov, drops, demoted = A.provenance(d), {}, set()  # drops: path -> status of its removal candidate
+        for r in q("SELECT kind, content, status, decision, evidence FROM candidates WHERE agent=? ORDER BY id", (agent,)):
+            if r["status"] == "proposed" or json.loads(r["decision"] or "{}").get("ts", "") >= rotated:
+                if r["kind"] == "remove":
+                    drops[r["content"]] = r["status"]
+                else:
+                    demoted.add(json.loads(r["evidence"] or "{}").get("demote"))
+        why = {"version": cur["id"], "reason": f"{size} characters of lessons > max_context_chars {cap}"}
+        for path in sorted((a for a in A.artifacts(d) if measured(prov, a)),
+                           key=lambda a: (prov.get(a, {}).get("gain", 0), prov.get(a, {}).get("ts", ""))):
+            # needed: its removal was turned down, under this path or the one it took the place of
+            needed = any(drops.get(p) == "rejected" for p in [path, *prov.get(path, {}).get("replaces", [])])
+            if path not in drops and not needed:
+                made.append(add_candidate(agent, "remove", f"drop-{slug(path, 30)}", path, why, "propose:prune"))
+                break
+            text, name = (d / path).read_text().strip(), A.parse_artifact_path(path)[1]
+            if (needed and path.startswith("rules/") and path not in demoted  # only when the pointer is the shorter one
+                    and len(" ".join(text.split())) > len(A.SKILL_LINE.format(d / A.artifact_path("skill", name)))):
+                made.append(add_candidate(agent, "skill", free_name(agent, "skill", name), text,
+                                          {**why, "demote": path, "replaces": {path: sha256(text)}}, "propose:demote"))
+                break
     return made

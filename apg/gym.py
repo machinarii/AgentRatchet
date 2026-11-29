@@ -351,6 +351,14 @@ def results(subject, after=0, by_check=False, shape=None):
     return out
 
 
+def seconds(subject, after=0):
+    """{task: [seconds, ...]} of non-errored runs, oldest first (what a speed lesson is judged on)."""
+    out = {}
+    for r in q("SELECT task, seconds FROM runs WHERE subject=? AND error=0 AND id>? ORDER BY id", (subject, after)):
+        out.setdefault(r["task"], []).append(r["seconds"])
+    return out
+
+
 def in_split(res, tasks):
     """Keys of per-check results ("task#i") that belong to `tasks`."""
     tasks = set(tasks)
